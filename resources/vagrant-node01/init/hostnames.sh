@@ -15,8 +15,6 @@ cat << 'EOF' > /etc/hosts
 127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4
 ::1         localhost localhost.localdomain localhost6 localhost6.localdomain6
 
-192.168.60.10   ca-um0-ctl001.az-a.m0.carcano.home.arpa ca-um0-ctl001.az-a.m0 vagrant-station
-192.168.60.11   ca-uc1-bld001.az-a.c1.carcano.home.arpa ca-uc1-bld001.az-a.c1 vagrant-runner01
 192.168.60.21   ca-us1-wrk001.az-a.s1.carcano.home.arpa ca-us1-wrk001.az-a.s1 vagrant-node01
 192.168.60.22   ca-us1-wrk002.az-b.s1.carcano.home.arpa ca-us1-wrk002.az-b.s1 vagrant-node02
 EOF

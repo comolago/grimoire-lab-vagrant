@@ -2,38 +2,9 @@
 settings:
   host_fqdn_base: "carcano.home.arpa"
   primary_disk_size: "100GB"
+  repo_auth_host: "repo.carcano.ch"
 
 machines:
-  - name: "vagrant-station"
-    hostname: "ca-um0-ctl001.az-a.m0"
-    box: "almalinux/9"
-    box_server_url: "https://vagrant.almalinux.org"
-    memory: 3072
-    cpus: 4
-    has_public: false
-    #forwarded_ports:
-      #- guest: 8080
-        #host: 8080
-        #host_ip: "127.0.0.1"
-    networks:
-      - ip: "192.168.60.10"
-        net_name: "priv-net"
-    init:
-      - hostnames.sh
-
-  - name: "vagrant-runner01"
-    hostname: "ca-uc1-bld001.az-a.c1"
-    box: "almalinux/9"
-    box_url: "https://repo.carcano.ch/vgboxes/grimoire/al9/metadata.json"
-    memory: 3072
-    cpus: 2
-    has_public: false
-    networks:
-      - ip: "192.168.60.11"
-        net_name: "priv-net"
-    init:
-      - hostnames.sh
-
   - name: "vagrant-node01"
     hostname: "ca-us1-wrk001.az-a.s1"
     box: "almalinux/9"
@@ -41,6 +12,10 @@ machines:
     memory: 2048
     cpus: 2
     has_public: false
+    #forwarded_ports:
+      #- guest: 8080
+        #host: 8080
+        #host_ip: "127.0.0.1"
     networks:
       - ip: "192.168.60.21"
         net_name: "priv-net"
@@ -50,7 +25,7 @@ machines:
   - name: "vagrant-node02"
     hostname: "ca-us1-wrk002.az-b.s1"
     box: "almalinux/9"
-    box_server_url: "https://vagrant.almalinux.org"
+    box_url: "https://repo.carcano.ch/vgboxes/grimoire/al9/metadata.json"
     memory: 2048
     cpus: 2
     has_public: false

@@ -29,23 +29,21 @@ end
 # Check repository credentials and inject Basic Auth into Vagrant's curl downloader
 repo_user = ENV['REPO_USER']
 repo_pass = ENV['REPO_PASS']
+repo_host = ENV['REPO_HOST'] || lab_config.dig('settings', 'repo_auth_host')
 
-if !repo_user.to_s.empty? && !repo_pass.to_s.empty?
+if !repo_user.to_s.empty? && !repo_pass.to_s.empty? && !repo_host.to_s.empty?
   require "vagrant/util/downloader"
-  module Vagrant
-    module Util
-      class Downloader
-        alias_method :orig_execute_curl, :execute_curl unless method_defined?(:orig_execute_curl)
-        def execute_curl(options, subprocess_options, &data_proc)
-          if @source.to_s.include?("repo.carcano.ch")
-            options = ["--user", "#{ENV['REPO_USER']}:#{ENV['REPO_PASS']}"] + options
-          end
-          orig_execute_curl(options, subprocess_options, &data_proc)
-        end
+  Vagrant::Util::Downloader.class_eval do
+    alias_method :orig_execute_curl, :execute_curl unless method_defined?(:orig_execute_curl)
+    define_method(:execute_curl) do |options, subprocess_options, &data_proc|
+      if @source.to_s.include?(repo_host)
+        options = ["--user", "#{repo_user}:#{repo_pass}"] + options
       end
+      orig_execute_curl(options, subprocess_options, &data_proc)
     end
   end
 end
+
 
 Vagrant.configure("2") do |config|
   settings  = lab_config['settings']
