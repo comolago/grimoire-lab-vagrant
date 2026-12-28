@@ -4,6 +4,10 @@
 require 'yaml'
 require 'fileutils'
 
+# Automatically select Hyper-V on native Windows and VirtualBox on Linux
+ENV['VAGRANT_DEFAULT_PROVIDER'] ||= Gem.win_platform? ? 'hyperv' : 'virtualbox'
+active_provider = ENV['VAGRANT_DEFAULT_PROVIDER']
+
 vagrantfile_dir = File.dirname(File.expand_path(__FILE__))
 config_file = File.join(vagrantfile_dir, "config.yml")
 
@@ -12,9 +16,10 @@ unless File.exist?(config_file)
 end
 lab_config = YAML.load_file(config_file)
 
-# Plugin management (VirtualBox only)
+# Plugin management: vagrant-disksize is only required on VirtualBox
 installed_plugins = `vagrant plugin list`
-required_plugins = ["vagrant-disksize", "vagrant-reload", "vagrant-scp"]
+required_plugins = ["vagrant-reload", "vagrant-scp"]
+required_plugins << "vagrant-disksize" if active_provider == "virtualbox"
 
 plugins_to_install = required_plugins.select { |plugin| !installed_plugins.include?(plugin) }
 unless plugins_to_install.empty?
@@ -44,6 +49,31 @@ if !repo_user.to_s.empty? && !repo_pass.to_s.empty? && !repo_host.to_s.empty?
   end
 end
 
+# On Windows + Hyper-V, ensure required internal switches exist and configure host IP
+if Gem.win_platform? && active_provider == "hyperv"
+  lab_config['machines'].each do |m|
+    (m['networks'] || []).each do |net|
+      net_name = net['net_name']
+      next if net_name.to_s.empty?
+
+      # Derive host gateway/interface IP (e.g. "192.168.60.10" -> "192.168.60.1")
+      host_ip = net['ip'].sub(/\.\d+$/, '.1')
+
+      ps_check = <<-PS
+        if (-not (Get-VMSwitch -Name '#{net_name}' -ErrorAction SilentlyContinue)) {
+          New-VMSwitch -Name '#{net_name}' -SwitchType Internal | Out-Null
+          Start-Sleep -Seconds 2
+        }
+        $iface = "vEthernet (#{net_name})"
+        if (-not (Get-NetIPAddress -InterfaceAlias $iface -IPAddress '#{host_ip}' -ErrorAction SilentlyContinue)) {
+          New-NetIPAddress -InterfaceAlias $iface -IPAddress '#{host_ip}' -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null
+        }
+        Set-NetConnectionProfile -InterfaceAlias $iface -NetworkCategory Private -ErrorAction SilentlyContinue
+      PS
+      system("powershell", "-NoProfile", "-Command", ps_check)
+    end
+  end
+end
 
 Vagrant.configure("2") do |config|
   settings  = lab_config['settings']
@@ -69,9 +99,7 @@ Vagrant.configure("2") do |config|
         end
       end
 
-      # --- VIRTUALBOX CONFIGURATION ---
-      node.disksize.size = disk_size
-
+      # --- VIRTUALBOX CONFIGURATION (Linux) ---
       node.vm.provider "virtualbox" do |vb|
         vb.name   = machine['name']
         vb.memory = machine['memory']
@@ -80,30 +108,101 @@ Vagrant.configure("2") do |config|
         vb.customize ["modifyvm", :id, "--audio", "none"]
       end
 
-      if machine['has_public']
-        node.vm.network "public_network", type: "dhcp"
-      end
+      if active_provider == "virtualbox"
+        node.disksize.size = disk_size
 
-      if machine['networks']
-        machine['networks'].each do |net|
-          node.vm.network "private_network", ip: net['ip'], virtualbox__intnet: net['net_name']
+        if machine['has_public']
+          node.vm.network "public_network", type: "dhcp"
+        end
+
+        if machine['networks']
+          machine['networks'].each do |net|
+            node.vm.network "private_network", ip: net['ip'], virtualbox__intnet: net['net_name']
+          end
+        end
+
+        if machine['forwarded_ports']
+          machine['forwarded_ports'].each do |port|
+            port_opts = {
+              guest: port['guest'],
+              host: port['host'],
+              auto_correct: true
+            }
+            port_opts[:protocol] = port['protocol'] if port['protocol']
+            port_opts[:host_ip]  = port['host_ip']  if port['host_ip']
+            node.vm.network "forwarded_port", **port_opts
+          end
         end
       end
 
-      if machine['forwarded_ports']
-        machine['forwarded_ports'].each do |port|
-          port_opts = {
-            guest: port['guest'],
-            host: port['host'],
-            auto_correct: true
-          }
-          port_opts[:protocol] = port['protocol'] if port['protocol']
-          port_opts[:host_ip]  = port['host_ip']  if port['host_ip']
-          node.vm.network "forwarded_port", **port_opts
+      # --- HYPER-V CONFIGURATION (Native Windows) ---
+      node.vm.provider "hyperv" do |hv|
+        hv.vmname = machine['name']
+        hv.memory = machine['memory']
+        hv.cpus   = machine['cpus']
+        hv.enable_virtualization_extensions = true
+        hv.linked_clone = false
+      end
+
+      if active_provider == "hyperv"
+        # Attach to "Default Switch" ONLY if VM does not exist yet
+        vm_exists = system("powershell", "-NoProfile", "-Command", "if (Get-VM -Name '#{machine['name']}' -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }")
+        unless vm_exists
+          node.vm.network "public_network", bridge: "Default Switch"
+        end
+
+        # After VM import and before start: resize VHDX disk and attach secondary internal NIC
+        node.trigger.before :"VagrantPlugins::HyperV::Action::StartInstance" do |trigger|
+          trigger.name = "Configure Hyper-V Disk and Private NIC"
+          trigger.ruby do |env, m|
+            vm_name = machine['name']
+            net_names = (machine['networks'] || []).map { |n| n['net_name'] }.join(",")
+
+            ps_setup = <<-PS
+              $vm = Get-VM -Name '#{vm_name}' -ErrorAction SilentlyContinue
+              if ($vm) {
+                $targetBytes = [int64]('#{disk_size}'.Replace('GB','')) * 1GB
+                $vhdPath = ($vm | Get-VMHardDiskDrive | Select-Object -First 1).Path
+                if ($vhdPath -and (Test-Path $vhdPath)) {
+                  $vhd = Get-VHD -Path $vhdPath
+                  if ($vhd.Size -lt $targetBytes) {
+                    Resize-VHD -Path $vhdPath -SizeBytes $targetBytes
+                  }
+                }
+                # Self-healing: remove duplicate NICs from Default Switch if any
+                $defaultNics = $vm | Get-VMNetworkAdapter | Where-Object { $_.SwitchName -eq 'Default Switch' }
+                if ($defaultNics.Count -gt 1) {
+                  $defaultNics | Select-Object -Skip 1 | Remove-VMNetworkAdapter
+                }
+                $nets = '#{net_names}'.Split(',') | Where-Object { $_ -ne '' }
+                foreach ($net in $nets) {
+                  $existing = $vm | Get-VMNetworkAdapter | Where-Object { $_.SwitchName -eq $net }
+                  if (-not $existing) {
+                    Add-VMNetworkAdapter -VMName '#{vm_name}' -SwitchName $net -Name $net
+                  } elseif ($existing.Count -gt 1) {
+                    $existing | Select-Object -Skip 1 | Remove-VMNetworkAdapter
+                  }
+                }
+              }
+            PS
+            system("powershell", "-NoProfile", "-Command", ps_setup)
+          end
+        end
+
+        # Configure static IP inside AlmaLinux strictly on eth1
+        if machine['networks'] && !machine['networks'].empty?
+          priv_ip = machine['networks'].first['ip']
+          node.vm.provision "shell", inline: <<-SHELL
+            if ip link show eth1 &>/dev/null; then
+              nmcli con delete "priv-net" &>/dev/null || true
+              nmcli con add type ethernet con-name "priv-net" ifname "eth1" ipv4.addresses "#{priv_ip}/24" ipv4.method manual autoconnect yes
+              nmcli con up "priv-net"
+            fi
+          SHELL
         end
       end
 
-      # --- PROVISIONING (LVM/XFS Disk Growth & Static Routes) ---
+      # --- COMMON PROVISIONING (LVM/XFS Disk Growth & Static Routes) ---
       route_script = ""
       if machine['static_route']
         r = machine['static_route']
@@ -177,6 +276,54 @@ EOF
             #{chmod_cmd}
             #{chown_cmd}
           SHELL
+        end
+      end
+
+      # --- ANSIBLE SSH CONFIG TRIGGERS (Portable Project-Local) ---
+      node.trigger.after [:up, :reload] do |trigger|
+        trigger.name = "Export SSH config for Ansible"
+        trigger.ruby do |env, m|
+          ssh_config_path = File.join(vagrantfile_dir, ".vagrant", "ssh.config")
+          FileUtils.mkdir_p(File.dirname(ssh_config_path))
+          info = m.ssh_info
+
+          # Prefer static private IP if defined (bypasses Hyper-V Default Switch isolation from WSL2)
+          has_static_ip = machine['networks'] && !machine['networks'].empty?
+          target_host   = has_static_ip ? machine['networks'].first['ip'] : info[:host]
+          target_port   = has_static_ip ? 22 : info[:port]
+
+          key_path = info[:private_key_path].first.to_s
+          if Gem.win_platform?
+            key_path = key_path.sub(/^([A-Za-z]):\//) { "/mnt/#{$1.downcase}/" }
+          end
+
+          vm_cfg = <<~SSH
+            Host #{m.name}
+              HostName #{target_host}
+              User #{info[:username]}
+              Port #{target_port}
+              UserKnownHostsFile /dev/null
+              StrictHostKeyChecking no
+              PasswordAuthentication no
+              IdentityFile #{key_path}
+              IdentitiesOnly yes
+              LogLevel ERROR
+              ForwardAgent yes
+          SSH
+          existing = File.exist?(ssh_config_path) ? File.read(ssh_config_path) : ""
+          cleaned = existing.gsub(/^Host #{Regexp.escape(m.name)}\b.*?(?=^Host |\z)/m, "")
+          File.binwrite(ssh_config_path, (cleaned.strip + "\n\n" + vm_cfg.strip + "\n").lstrip)
+        end
+      end
+
+      node.trigger.after [:destroy] do |trigger|
+        trigger.name = "Remove SSH config for Ansible"
+        trigger.ruby do |env, m|
+          ssh_config_path = File.join(vagrantfile_dir, ".vagrant", "ssh.config")
+          if File.exist?(ssh_config_path)
+            cleaned = File.read(ssh_config_path).gsub(/^Host #{Regexp.escape(m.name)}\b.*?(?=^Host |\z)/m, "")
+            File.binwrite(ssh_config_path, cleaned.strip.empty? ? "" : cleaned.strip + "\n")
+          end
         end
       end
     end

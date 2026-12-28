@@ -1,0 +1,6 @@
+---
+roles:
+  - name: timesync
+    src: https://github.com/linux-system-roles/timesync.git
+    scm: git
+    version: main

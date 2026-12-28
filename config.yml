@@ -19,8 +19,8 @@ machines:
     networks:
       - ip: "192.168.60.21"
         net_name: "priv-net"
-    init:
-      - hostnames.sh
+    #init:
+      #- hostnames.sh
 
   - name: "vagrant-node02"
     hostname: "ca-us1-wrk002.az-b.s1"
@@ -32,5 +32,5 @@ machines:
     networks:
       - ip: "192.168.60.22"
         net_name: "priv-net"
-    init:
-      - hostnames.sh
+    #init:
+      #- hostnames.sh

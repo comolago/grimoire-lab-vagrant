@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4
+::1         localhost localhost.localdomain localhost6 localhost6.localdomain6
+
+{% for host in groups['all'] %}
+{% set facts = hostvars[host]['ansible_facts'] %}
+{% set eth1_ip = facts.get('eth1', {}).get('ipv4', {}).get('address', '') %}
+{% if eth1_ip %}
+{{ "%-15s" | format(eth1_ip) }} {{ facts['fqdn'] }} {{ facts['hostname'] }}
+{% endif %}
+{% endfor %}

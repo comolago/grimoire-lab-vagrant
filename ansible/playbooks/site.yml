@@ -1,0 +1,51 @@
+---
+- name: Bootstrap and verify AlmaLinux 9 Lab Nodes
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Verify that interface eth1 has a valid IPv4 address
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['eth1'] is defined
+          - ansible_facts['eth1']['ipv4'] is defined
+          - ansible_facts['eth1']['ipv4']['address'] is defined
+        fail_msg: "Interface eth1 does not have a valid IPv4 address on {{ inventory_hostname }}"
+        quiet: true
+
+    - name: Register network facts as host variables
+      ansible.builtin.set_fact:
+        private_ip: "{{ ansible_facts['eth1']['ipv4']['address'] }}"
+        fqdn: "{{ ansible_facts['fqdn'] }}"
+
+    - name: Generate /etc/hosts with all cluster nodes
+      ansible.builtin.template:
+        src: templates/hosts.j2
+        dest: /etc/hosts
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Verify private network connectivity between all nodes
+      ansible.builtin.command:
+        cmd: "ping -c 1 -W 2 {{ hostvars[item]['private_ip'] }}"
+      loop: "{{ groups['all'] }}"
+      when: item != inventory_hostname
+      changed_when: false
+
+    - name: Ensure essential sysadmin packages are installed
+      ansible.builtin.dnf:
+        name: "{{ base_packages }}"
+        state: present
+      when: base_packages is defined and base_packages | length > 0
+
+    - name: Configure time synchronization (auto-detects chrony/ntp)
+      ansible.builtin.include_role:
+        name: timesync
+
+    - name: Display node summary
+      ansible.builtin.debug:
+        msg: >-
+          Node {{ inventory_hostname }} ({{ fqdn }}) is ready on {{ private_ip }} -
+          Disk / size: {{ ansible_facts['mounts'] | selectattr('mount', 'equalto', '/') | map(attribute='size_total') | first | human_readable }}

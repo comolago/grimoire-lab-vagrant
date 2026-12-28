@@ -1,0 +1,16 @@
+---
+base_packages:
+  - vim
+  - curl
+  - wget
+  - tar
+  - jq
+  - bash-completion
+
+timesync_ntp_servers:
+  - hostname: 0.pool.ntp.org
+    iburst: true
+  - hostname: 1.pool.ntp.org
+    iburst: true
+  - hostname: 2.pool.ntp.org
+    iburst: true
