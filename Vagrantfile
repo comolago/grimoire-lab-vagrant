@@ -49,6 +49,14 @@ if !repo_user.to_s.empty? && !repo_pass.to_s.empty? && !repo_host.to_s.empty?
   end
 end
 
+# Check Windows Administrator privileges before running Hyper-V commands
+if Gem.win_platform? && active_provider == "hyperv"
+  is_admin = system("powershell", "-NoProfile", "-Command", "exit ([int](-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)))")
+  unless is_admin
+    raise "Critical error: Hyper-V management requires an Administrator terminal. Please restart your terminal as Administrator."
+  end
+end
+
 # On Windows + Hyper-V, ensure required internal switches exist and configure host IP
 if Gem.win_platform? && active_provider == "hyperv"
   lab_config['machines'].each do |m|
@@ -145,18 +153,31 @@ Vagrant.configure("2") do |config|
       end
 
       if active_provider == "hyperv"
+        require 'digest'
+
         # Attach to "Default Switch" ONLY if VM does not exist yet
         vm_exists = system("powershell", "-NoProfile", "-Command", "if (Get-VM -Name '#{machine['name']}' -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }")
         unless vm_exists
           node.vm.network "public_network", bridge: "Default Switch"
         end
 
-        # After VM import and before start: resize VHDX disk and attach secondary internal NIC
+        # Generate deterministic Hyper-V static MACs (00:15:5D:xx:xx:xx) per VM + Network
+        nic_configs = (machine['networks'] || []).map do |net|
+          hex = Digest::MD5.hexdigest("#{machine['name']}-#{net['net_name']}")[0, 6].upcase
+          {
+            net_name: net['net_name'],
+            ip:       net['ip'],
+            mac_hv:   "00155D#{hex}",
+            mac_lnx:  "00:15:5d:#{hex[0..1]}:#{hex[2..3]}:#{hex[4..5]}".downcase
+          }
+        end
+
+        # After VM import and before start: resize VHDX disk and attach secondary internal NICs with static MACs
         node.trigger.before :"VagrantPlugins::HyperV::Action::StartInstance" do |trigger|
-          trigger.name = "Configure Hyper-V Disk and Private NIC"
+          trigger.name = "Configure Hyper-V Disk and Private NICs"
           trigger.ruby do |env, m|
             vm_name = machine['name']
-            net_names = (machine['networks'] || []).map { |n| n['net_name'] }.join(",")
+            nic_ps_list = nic_configs.map { |c| "@{Net='#{c[:net_name]}'; Mac='#{c[:mac_hv]}'}" }.join(", ")
 
             ps_setup = <<-PS
               $vm = Get-VM -Name '#{vm_name}' -ErrorAction SilentlyContinue
@@ -169,18 +190,28 @@ Vagrant.configure("2") do |config|
                     Resize-VHD -Path $vhdPath -SizeBytes $targetBytes
                   }
                 }
+
                 # Self-healing: remove duplicate NICs from Default Switch if any
                 $defaultNics = $vm | Get-VMNetworkAdapter | Where-Object { $_.SwitchName -eq 'Default Switch' }
                 if ($defaultNics.Count -gt 1) {
                   $defaultNics | Select-Object -Skip 1 | Remove-VMNetworkAdapter
                 }
-                $nets = '#{net_names}'.Split(',') | Where-Object { $_ -ne '' }
-                foreach ($net in $nets) {
+
+                $desiredNics = @(#{nic_ps_list})
+                foreach ($item in $desiredNics) {
+                  $net = $item.Net
+                  $mac = $item.Mac
                   $existing = $vm | Get-VMNetworkAdapter | Where-Object { $_.SwitchName -eq $net }
                   if (-not $existing) {
-                    Add-VMNetworkAdapter -VMName '#{vm_name}' -SwitchName $net -Name $net
-                  } elseif ($existing.Count -gt 1) {
-                    $existing | Select-Object -Skip 1 | Remove-VMNetworkAdapter
+                    Add-VMNetworkAdapter -VMName '#{vm_name}' -SwitchName $net -Name $net -StaticMacAddress $mac
+                  } else {
+                    if ($existing.Count -gt 1) {
+                      $existing | Select-Object -Skip 1 | Remove-VMNetworkAdapter
+                    }
+                    $nic = $existing | Select-Object -First 1
+                    if ($nic.MacAddress -ne $mac) {
+                      Set-VMNetworkAdapter -VMNetworkAdapter $nic -StaticMacAddress $mac
+                    }
                   }
                 }
               }
@@ -189,15 +220,50 @@ Vagrant.configure("2") do |config|
           end
         end
 
-        # Configure static IP inside AlmaLinux strictly on eth1
-        if machine['networks'] && !machine['networks'].empty?
-          priv_ip = machine['networks'].first['ip']
-          node.vm.provision "shell", inline: <<-SHELL
-            if ip link show eth1 &>/dev/null; then
-              nmcli con delete "priv-net" &>/dev/null || true
-              nmcli con add type ethernet con-name "priv-net" ifname "eth1" ipv4.addresses "#{priv_ip}/24" ipv4.method manual autoconnect yes
-              nmcli con up "priv-net"
-            fi
+        # Configure static IP inside Linux guest (supports NetworkManager/nmcli AND Netplan)
+        unless nic_configs.empty?
+          payload = nic_configs.map { |c| "#{c[:net_name]}|#{c[:mac_lnx]}|#{c[:ip]}" }.join(";")
+          node.vm.provision "shell", args: [payload], inline: <<-SHELL
+            IFS=';' read -ra ENTRIES <<< "$1"
+            IDX=1
+            for ENTRY in "${ENTRIES[@]}"; do
+              [ -z "$ENTRY" ] && continue
+              NET_NAME="${ENTRY%%|*}"
+              REST="${ENTRY#*|}"
+              TARGET_MAC="${REST%%|*}"
+              PRIV_IP="${REST#*|}"
+              CON_NAME="priv-net-${IDX}"
+
+              PRIV_IFACE=$(ip -o link | awk -v mac="$TARGET_MAC" 'tolower($0) ~ mac {gsub(":", "", $2); print $2}' | head -n1)
+              if [ -z "$PRIV_IFACE" ]; then
+                echo "ERROR: Interface with MAC $TARGET_MAC not found for network $NET_NAME" >&2
+                exit 1
+              fi
+
+              if command -v nmcli &>/dev/null; then
+                sudo nmcli con delete "$CON_NAME" &>/dev/null || true
+                sudo nmcli con add type ethernet con-name "$CON_NAME" ifname "$PRIV_IFACE" ipv4.addresses "${PRIV_IP}/24" ipv4.method manual autoconnect yes
+                sudo nmcli con up "$CON_NAME"
+              elif command -v netplan &>/dev/null; then
+                NETPLAN_FILE="/etc/netplan/60-vagrant-${CON_NAME}.yaml"
+                sudo bash -c "cat > '$NETPLAN_FILE'" <<EOF
+network:
+  version: 2
+  ethernets:
+    ${PRIV_IFACE}:
+      dhcp4: no
+      addresses:
+        - ${PRIV_IP}/24
+EOF
+                sudo chmod 600 "$NETPLAN_FILE"
+                sudo netplan apply
+              else
+                echo "ERROR: Neither nmcli nor netplan found on guest OS." >&2
+                exit 1
+              fi
+
+              IDX=$((IDX + 1))
+            done
           SHELL
         end
       end
@@ -224,18 +290,39 @@ EOF
       end
 
       node.vm.provision "shell", inline: <<-SHELL
-        sudo dnf install -y cloud-utils-growpart
-        TARGET_DEV=$(lsblk -l | grep 'part /$' | awk '{print "/dev/"$1}' | sed 's/[0-9]*//g' | head -n1)
-        PART_NUM=$(lsblk -l | grep 'part /$' | awk '{print $1}' | grep -o '[0-9]*$' | head -n1)
-        if [ ! -z "$TARGET_DEV" ] && [ ! -z "$PART_NUM" ]; then
-          sudo growpart $TARGET_DEV $PART_NUM || true
+        # Install growpart using the available package manager
+        if command -v dnf &>/dev/null; then
+          sudo dnf install -y cloud-utils-growpart
+        elif command -v apt-get &>/dev/null; then
+          sudo apt-get update -qq && sudo apt-get install -y -qq cloud-guest-utils
         fi
-        if vgs vg_main &>/dev/null; then
-          sudo lvresize -l+100%FREE /dev/vg_main/lv_root
+
+        # Grow root partition (works for both standard partitions and LVM PVs)
+        ROOT_SRC=$(findmnt -n -o SOURCE /)
+        if [[ "$ROOT_SRC" == /dev/mapper/* ]]; then
+          VG_NAME=$(lvs --noheadings -o vg_name "$ROOT_SRC" | tr -d ' ')
+          PV_DEV=$(pvs --noheadings -o pv_name -S "vg_name=$VG_NAME" | tr -d ' ' | head -n1)
+          TARGET_DEV=$(echo "$PV_DEV" | sed 's/[0-9]*$//')
+          PART_NUM=$(echo "$PV_DEV" | grep -o '[0-9]*$')
+          [ -n "$TARGET_DEV" ] && [ -n "$PART_NUM" ] && sudo growpart "$TARGET_DEV" "$PART_NUM" || true
+          sudo pvresize "$PV_DEV" || true
+          sudo lvextend -l +100%FREE "$ROOT_SRC" || true
+        else
+          TARGET_DEV=$(echo "$ROOT_SRC" | sed 's/[0-9]*$//')
+          PART_NUM=$(echo "$ROOT_SRC" | grep -o '[0-9]*$')
+          [ -n "$TARGET_DEV" ] && [ -n "$PART_NUM" ] && sudo growpart "$TARGET_DEV" "$PART_NUM" || true
+        fi
+
+        # Expand filesystem based on its actual type (XFS vs ext4)
+        FS_TYPE=$(findmnt -n -o FSTYPE /)
+        if [ "$FS_TYPE" = "xfs" ]; then
           sudo xfs_growfs /
+        elif [ "$FS_TYPE" = "ext4" ]; then
+          sudo resize2fs "$ROOT_SRC"
         fi
+
         #{route_script}
-        sudo systemctl restart sshd
+        sudo systemctl restart sshd || sudo systemctl restart ssh || true
       SHELL
 
       # --- INIT SCRIPTS ---
@@ -279,7 +366,7 @@ EOF
         end
       end
 
-      # --- ANSIBLE SSH CONFIG TRIGGERS (Portable Project-Local) ---
+      # --- ANSIBLE SSH CONFIG TRIGGERS (Thread-Safe & Portable) ---
       node.trigger.after [:up, :reload] do |trigger|
         trigger.name = "Export SSH config for Ansible"
         trigger.ruby do |env, m|
@@ -287,7 +374,6 @@ EOF
           FileUtils.mkdir_p(File.dirname(ssh_config_path))
           info = m.ssh_info
 
-          # Prefer static private IP if defined (bypasses Hyper-V Default Switch isolation from WSL2)
           has_static_ip = machine['networks'] && !machine['networks'].empty?
           target_host   = has_static_ip ? machine['networks'].first['ip'] : info[:host]
           target_port   = has_static_ip ? 22 : info[:port]
@@ -310,9 +396,17 @@ EOF
               LogLevel ERROR
               ForwardAgent yes
           SSH
-          existing = File.exist?(ssh_config_path) ? File.read(ssh_config_path) : ""
-          cleaned = existing.gsub(/^Host #{Regexp.escape(m.name)}\b.*?(?=^Host |\z)/m, "")
-          File.binwrite(ssh_config_path, (cleaned.strip + "\n\n" + vm_cfg.strip + "\n").lstrip)
+
+          File.open(ssh_config_path, File::RDWR | File::CREAT, 0644) do |f|
+            f.flock(File::LOCK_EX)
+            existing = f.read
+            cleaned  = existing.gsub(/^Host #{Regexp.escape(m.name)}\b.*?(?=^Host |\z)/m, "")
+            content  = (cleaned.strip + "\n\n" + vm_cfg.strip + "\n").lstrip
+            f.rewind
+            f.write(content)
+            f.flush
+            f.truncate(f.pos)
+          end
         end
       end
 
@@ -321,8 +415,15 @@ EOF
         trigger.ruby do |env, m|
           ssh_config_path = File.join(vagrantfile_dir, ".vagrant", "ssh.config")
           if File.exist?(ssh_config_path)
-            cleaned = File.read(ssh_config_path).gsub(/^Host #{Regexp.escape(m.name)}\b.*?(?=^Host |\z)/m, "")
-            File.binwrite(ssh_config_path, cleaned.strip.empty? ? "" : cleaned.strip + "\n")
+            File.open(ssh_config_path, File::RDWR, 0644) do |f|
+              f.flock(File::LOCK_EX)
+              cleaned = f.read.gsub(/^Host #{Regexp.escape(m.name)}\b.*?(?=^Host |\z)/m, "")
+              content = cleaned.strip.empty? ? "" : cleaned.strip + "\n"
+              f.rewind
+              f.write(content)
+              f.flush
+              f.truncate(f.pos)
+            end
           end
         end
       end
